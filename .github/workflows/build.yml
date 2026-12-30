@@ -1,0 +1,243 @@
+name: Build VR APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/vrcam app/src/main/assets
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'com.example.vrcam'
+              compileSdk 35
+              defaultConfig {
+                  applicationId 'com.example.vrcam'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 3
+                  versionName '1.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <application android:label="VR Camera"
+                  android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:screenOrientation="landscape"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/vrcam/MainActivity.java <<'EOF'
+          package com.example.vrcam;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import java.io.*;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                  web.addJavascriptInterface(this, "App");
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public void onPermissionRequest(PermissionRequest r) {
+                          r.grant(r.getResources());
+                      }
+                  });
+                  setContentView(web);
+                  if (checkSelfPermission(Manifest.permission.CAMERA) == 0) load();
+                  else requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] p, int[] result) {
+                  load();
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean focus) {
+                  super.onWindowFocusChanged(focus);
+                  getWindow().getDecorView().setSystemUiVisibility(
+                      View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                      | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+              }
+
+              private void load() {
+                  try (InputStream in = getAssets().open("index.html")) {
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[4096];
+                      int n;
+                      while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                      web.loadDataWithBaseURL("https://vrcam.local/", out.toString("UTF-8"),
+                          "text/html", "UTF-8", null);
+                  } catch (IOException e) {
+                      toast("Could not load app");
+                  }
+              }
+
+              @JavascriptInterface
+              public void save(String data) {
+                  try {
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Images.Media.DISPLAY_NAME, "vr_" + System.currentTimeMillis() + ".jpg");
+                      v.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
+                      Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                      try (OutputStream o = getContentResolver().openOutputStream(uri)) {
+                          o.write(Base64.decode(data.substring(data.indexOf(',') + 1), Base64.DEFAULT));
+                      }
+                      toast("Photo saved");
+                  } catch (Exception e) {
+                      toast("Save failed");
+                  }
+              }
+
+              private void toast(String s) {
+                  runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_SHORT).show());
+              }
+          }
+          EOF
+
+          cat > app/src/main/assets/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>body{margin:0;background:#000;overflow:hidden}canvas,video{position:fixed;inset:0;width:100vw;height:100vh;touch-action:none}video{object-fit:cover}</style></head><body>
+          <video id="v" autoplay playsinline muted></video><canvas id="c"></canvas>
+          <script type="module">
+          const c=document.getElementById('c'), x=c.getContext('2d'), v=document.getElementById('v');
+          let hand=null, cur=null, pinch=false, menu=true, game=false, palm=0, held=false, score=0, ran=0, msg='হাত ট্র্যাকিং লোড হচ্ছে...', last=-1;
+          let box={x:.2,y:.4}, ball={x:.5,y:.5};
+          const filters=['none','grayscale(1)','sepia(.7) saturate(1.5)','brightness(1.8)']; let f=0;
+
+          navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:480,height:360}})
+            .then(s=>v.srcObject=s).catch(()=>msg='ক্যামেরার অনুমতি দিন');
+
+          (async()=>{try{
+            const base='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+            const m=await import(base+'/vision_bundle.mjs');
+            const files=await m.FilesetResolver.forVisionTasks(base+'/wasm');
+            hand=await m.HandLandmarker.createFromOptions(files,{baseOptions:{delegate:'GPU',modelAssetPath:
+              'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task'},
+              runningMode:'VIDEO',numHands:1});
+            msg='হাত দেখান। চিমটি = ক্লিক, খোলা তালু = মেনু';
+          }catch(e){msg='লোড হয়নি। ইন্টারনেট চালু করে আবার খুলুন'}})();
+
+          function buttons(){
+            if(!menu)return [];
+            return ['ব্রাউজার','ইউটিউব','বেলুন গেম','ফিল্টার','ছবি তুলুন'].map((t,i)=>
+              ({t,x:c.width*(.04+i*.19),y:c.height*.07,w:c.width*.16,h:c.height*.18}));
+          }
+          function click(p){
+            const b=buttons().find(b=>p.x>b.x&&p.x<b.x+b.w&&p.y>b.y&&p.y<b.y+b.h);
+            if(b){
+              if(b.t==='বেলুন গেম'){game=!game;score=0}
+              else if(b.t==='ফিল্টার')f=(f+1)%filters.length;
+              else if(b.t==='ছবি তুলুন'){
+              const o=document.createElement('canvas'), k=o.getContext('2d');
+              o.width=v.videoWidth;o.height=v.videoHeight;k.filter=filters[f];k.drawImage(v,0,0);
+              App.save(o.toDataURL('image/jpeg',.9));
+            }
+              else msg=b.t+' পরের ধাপে আসবে';
+              return;
+            }
+            if(Math.hypot(p.x-box.x*c.width,p.y-box.y*c.height)<c.height*.15)held=true;
+          }
+          function circle(px,py,r,color){x.fillStyle=color;x.beginPath();x.arc(px,py,r,0,7);x.fill()}
+          function text(t,px,py){x.fillStyle='#fff';x.font=(c.height*.05)+'px sans-serif';x.textAlign='center';x.textBaseline='middle';x.fillText(t,px,py)}
+
+          function track(ox,oy,w,h){
+            if(!hand||!v.videoWidth||v.currentTime===last||performance.now()-ran<50)return;
+            ran=performance.now();
+            last=v.currentTime;
+            const l=hand.detectForVideo(v,performance.now()).landmarks[0];
+            if(!l){cur=null;pinch=held=false;palm=0;return}
+            const d=(a,b)=>Math.hypot((l[a].x-l[b].x)*w,(l[a].y-l[b].y)*h);
+            const p={x:ox+(l[4].x+l[8].x)/2*w,y:oy+(l[4].y+l[8].y)/2*h};
+            cur=cur?{x:(cur.x+p.x)/2,y:(cur.y+p.y)/2}:p;
+            const ratio=d(4,8)/d(0,9);
+            if(!pinch&&ratio<.3){pinch=true;click(cur)}
+            else if(pinch&&ratio>.5){pinch=held=false}
+            const open=!pinch&&ratio>.8&&[8,12,16,20].every(i=>d(0,i)>d(0,i-2)*1.15);
+            if(!open)palm=0;
+            else if(!palm)palm=performance.now();
+            else if(palm>0&&performance.now()-palm>1000){menu=!menu;palm=-1}
+          }
+
+          function draw(){
+            if(c.width!==innerWidth||c.height!==innerHeight){c.width=innerWidth;c.height=innerHeight}
+            const W=c.width,H=c.height,s=Math.max(W/(v.videoWidth||W),H/(v.videoHeight||H));
+            const w=(v.videoWidth||W)*s,h=(v.videoHeight||H)*s,ox=(W-w)/2,oy=(H-h)/2;
+            x.clearRect(0,0,W,H);
+            v.style.filter=filters[f];
+                        track(ox,oy,w,h);
+            if(held&&cur)box={x:cur.x/W,y:cur.y/H};
+            x.fillStyle=held?'#4caf50':'#2196f3';
+            x.fillRect(box.x*W-H*.1,box.y*H-H*.1,H*.2,H*.2);
+            text('ধরুন',box.x*W,box.y*H);
+            if(game){
+              if(cur&&Math.hypot(cur.x-ball.x*W,cur.y-ball.y*H)<H*.1){score++;ball={x:.1+Math.random()*.8,y:.35+Math.random()*.5}}
+              circle(ball.x*W,ball.y*H,H*.08,'#f44336');
+              text('স্কোর: '+score,W/2,H*.32);
+            }
+            for(const b of buttons()){
+              x.fillStyle='#000b';x.fillRect(b.x,b.y,b.w,b.h);
+              text(b.t,b.x+b.w/2,b.y+b.h/2);
+            }
+            text(msg,W/2,H*.93);
+            if(cur)circle(cur.x,cur.y,H*.025,pinch?'#4caf50':'#fff');
+            requestAnimationFrame(draw);
+          }
+          c.onpointerdown=e=>click({x:e.clientX,y:e.clientY});
+          c.onpointermove=e=>{if(held)box={x:e.clientX/c.width,y:e.clientY/c.height}};
+          c.onpointerup=()=>held=false;
+          draw();
+          </script></body></html>
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vr-camera-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
